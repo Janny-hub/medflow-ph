@@ -216,6 +216,7 @@ const PENDING_WORKSPACES_SYNC_KEY = 'medflow_ph_pending_workspaces_sync';
 const PENDING_CLINICIAN_DELETIONS_KEY = 'medflow_ph_pending_clinician_deletions';
 const DELETED_CLINICIANS_TOMBSTONES_KEY = 'medflow_ph_deleted_clinicians_tombstones_v1';
 const BANNED_CLINICIANS_LEDGER_KEY = 'medflow_ph_banned_clinicians_ledger_v1';
+const SUBSCRIPTION_EXPIRY_LEDGER_KEY = 'medflow_ph_subscription_expiry_ledger_v1';
 const REVOKED_LEDGER_DOC_ID = '__revoked_ledger__';
 
 if (typeof window !== 'undefined') {
@@ -232,9 +233,17 @@ interface RevokedLedgerMap {
   usernames: Record<string, string>;
 }
 
+export interface SubscriptionOverrideEntry {
+  startDate?: string;
+  endDate: string;
+  approvalStatus?: 'pending' | 'approved' | 'rejected' | 'banned';
+  updatedAt: string;
+}
+
 interface GlobalRevokedPayload {
   deleted: RevokedLedgerMap;
   banned: RevokedLedgerMap;
+  subscriptions?: Record<string, SubscriptionOverrideEntry>;
 }
 
 function readRevokedLedger(storageKey: string): RevokedLedgerMap {
@@ -260,6 +269,53 @@ function writeRevokedLedger(storageKey: string, ledger: RevokedLedgerMap): void 
   } catch {
     // Ignore storage errors
   }
+}
+
+function readSubscriptionOverridesLedger(): Record<string, SubscriptionOverrideEntry> {
+  try {
+    const raw = localStorage.getItem(SUBSCRIPTION_EXPIRY_LEDGER_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return {};
+}
+
+function writeSubscriptionOverridesLedger(map: Record<string, SubscriptionOverrideEntry>): void {
+  try {
+    localStorage.setItem(SUBSCRIPTION_EXPIRY_LEDGER_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function setClinicianSubscriptionOverrideLocally(
+  clinicianId: string,
+  endDate: string,
+  startDate?: string,
+  approvalStatus?: 'pending' | 'approved' | 'rejected' | 'banned'
+): void {
+  if (!clinicianId || !endDate) return;
+  const map = readSubscriptionOverridesLedger();
+  map[clinicianId] = {
+    startDate,
+    endDate,
+    approvalStatus,
+    updatedAt: new Date().toISOString()
+  };
+  writeSubscriptionOverridesLedger(map);
+  void syncRevokedLedgerToFirestore();
+}
+
+export function getClinicianSubscriptionOverrideLocally(
+  clinicianId?: string
+): SubscriptionOverrideEntry | null {
+  if (!clinicianId) return null;
+  const map = readSubscriptionOverridesLedger();
+  return map[clinicianId] || null;
 }
 
 function purgeDeletedFromPendingQueues(clinicianId?: string, email?: string, username?: string): void {
@@ -331,6 +387,17 @@ export async function pullRevokedLedgerFromFirestore(): Promise<void> {
       Object.assign(localBan.usernames, remotePayload.banned.usernames || {});
       writeRevokedLedger(BANNED_CLINICIANS_LEDGER_KEY, localBan);
     }
+    if (remotePayload.subscriptions && typeof remotePayload.subscriptions === 'object') {
+      const localSubs = readSubscriptionOverridesLedger();
+      for (const [cid, remoteEntry] of Object.entries(remotePayload.subscriptions)) {
+        if (!remoteEntry || !remoteEntry.endDate) continue;
+        const existing = localSubs[cid];
+        if (!existing || !existing.updatedAt || (remoteEntry.updatedAt && remoteEntry.updatedAt >= existing.updatedAt)) {
+          localSubs[cid] = remoteEntry;
+        }
+      }
+      writeSubscriptionOverridesLedger(localSubs);
+    }
     purgeDeletedFromPendingQueues();
   } catch {
     // Ignore network errors while offline
@@ -345,7 +412,8 @@ export async function syncRevokedLedgerToFirestore(overwriteRemote = false): Pro
     }
     const payload: GlobalRevokedPayload = {
       deleted: readRevokedLedger(DELETED_CLINICIANS_TOMBSTONES_KEY),
-      banned: readRevokedLedger(BANNED_CLINICIANS_LEDGER_KEY)
+      banned: readRevokedLedger(BANNED_CLINICIANS_LEDGER_KEY),
+      subscriptions: readSubscriptionOverridesLedger()
     };
     await restUpsertDoc('workspaces', REVOKED_LEDGER_DOC_ID, {
       clinicianId: REVOKED_LEDGER_DOC_ID,
@@ -365,6 +433,12 @@ export function markClinicianDeletedLocally(clinicianId: string, email?: string,
   if (email && email.trim()) ledger.emails[email.trim().toLowerCase()] = nowIso;
   if (username && username.trim()) ledger.usernames[username.trim().toLowerCase()] = nowIso;
   writeRevokedLedger(DELETED_CLINICIANS_TOMBSTONES_KEY, ledger);
+
+  const subMap = readSubscriptionOverridesLedger();
+  if (subMap[clinicianId]) {
+    delete subMap[clinicianId];
+    writeSubscriptionOverridesLedger(subMap);
+  }
 
   purgeDeletedFromPendingQueues(clinicianId, email, username);
 
@@ -884,6 +958,19 @@ export async function verifyClinicianOnFirestore(
         markClinicianBannedLocally(clinicianId, parsed.email || email, parsed.username || username);
         return 'banned';
       }
+      if (parsed?.subscriptionEndDate) {
+        const subOverride = getClinicianSubscriptionOverrideLocally(clinicianId);
+        if (!subOverride) {
+          const map = readSubscriptionOverridesLedger();
+          map[clinicianId] = {
+            startDate: parsed.subscriptionStartDate,
+            endDate: parsed.subscriptionEndDate,
+            approvalStatus: parsed.approvalStatus,
+            updatedAt: new Date().toISOString()
+          };
+          writeSubscriptionOverridesLedger(map);
+        }
+      }
       return 'active';
     }
     return 'offline';
@@ -917,6 +1004,12 @@ export async function fetchAllCliniciansFromFirestore(): Promise<ClinicianAccoun
           }
           const localPending = pendingSyncMap[parsed.id];
           const finalAcc: ClinicianAccount = localPending ? { ...parsed, ...localPending } : parsed;
+          const subOverride = getClinicianSubscriptionOverrideLocally(finalAcc.id);
+          if (subOverride && subOverride.endDate) {
+            finalAcc.subscriptionEndDate = subOverride.endDate;
+            if (subOverride.startDate) finalAcc.subscriptionStartDate = subOverride.startDate;
+            if (subOverride.approvalStatus) finalAcc.approvalStatus = subOverride.approvalStatus;
+          }
           if (finalAcc.approvalStatus === 'banned' || isClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username)) {
             finalAcc.approvalStatus = 'banned';
             markClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username);
@@ -936,6 +1029,12 @@ export async function fetchAllCliniciansFromFirestore(): Promise<ClinicianAccoun
       if (parsed && parsed.id && !isClinicianDeletedLocally(parsed.id, parsed.email, parsed.username)) {
         const localPending = pendingSyncMap[parsed.id];
         const finalAcc: ClinicianAccount = localPending ? { ...parsed, ...localPending } : parsed;
+        const subOverride = getClinicianSubscriptionOverrideLocally(finalAcc.id);
+        if (subOverride && subOverride.endDate) {
+          finalAcc.subscriptionEndDate = subOverride.endDate;
+          if (subOverride.startDate) finalAcc.subscriptionStartDate = subOverride.startDate;
+          if (subOverride.approvalStatus) finalAcc.approvalStatus = subOverride.approvalStatus;
+        }
         if (finalAcc.approvalStatus === 'banned' || isClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username)) {
           finalAcc.approvalStatus = 'banned';
           markClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username);

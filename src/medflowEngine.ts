@@ -22,6 +22,7 @@ import {
   buildDiagnosticsWorkspaceHTML,
   buildPatientRecordsHTML,
   isClinicianSubscriptionExpired,
+  getEffectiveTodayDateStr,
   getSubscriptionDaysRemaining,
   buildHiddenAdminPortalHTML,
   renderClearFormIconButtonHTML,
@@ -62,9 +63,12 @@ import {
   markClinicianBannedLocally,
   unmarkClinicianBannedLocally,
   isClinicianBannedLocally,
+  setClinicianSubscriptionOverrideLocally,
+  getClinicianSubscriptionOverrideLocally,
   getPendingClinicianSyncMap,
   verifyClinicianOnFirestore
 } from './firebase';
+import { buildStandaloneAdminPortalFileHTML } from './standaloneAdminBuilder';
 
 declare global {
   interface Window {
@@ -249,6 +253,7 @@ export function initMedFlowEngine(): void {
   window.appState = appState;
 
   function isHiddenAdminPortalRoute(): boolean {
+    if (appState.forceAdminPortalView) return true;
     const params = new URLSearchParams(window.location.search);
     const hash = (window.location.hash || '').toLowerCase();
     return (
@@ -280,6 +285,12 @@ export function initMedFlowEngine(): void {
       if (isClinicianDeletedLocally(rawAcc.id, rawAcc.email, rawAcc.username)) continue;
       const pendingLocal = pendingSyncMap[rawAcc.id];
       const acc: ClinicianAccount = pendingLocal ? { ...rawAcc, ...pendingLocal } : { ...rawAcc };
+      const subOverride = getClinicianSubscriptionOverrideLocally(acc.id);
+      if (subOverride) {
+        if (subOverride.endDate) acc.subscriptionEndDate = subOverride.endDate;
+        if (subOverride.startDate) acc.subscriptionStartDate = subOverride.startDate;
+        if (subOverride.approvalStatus) acc.approvalStatus = subOverride.approvalStatus as any;
+      }
       if (isClinicianBannedLocally(acc.id, acc.email, acc.username)) {
         acc.approvalStatus = 'banned';
       }
@@ -288,41 +299,61 @@ export function initMedFlowEngine(): void {
     return cleaned;
   }
 
+  function forceClearActiveSessionAndRedirect(reasonMessage?: string): void {
+    appState.activeClinician = null;
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    if (reasonMessage) {
+      appState.lastAuthNotice = reasonMessage;
+    }
+    const bottomNav = document.getElementById('bottom-nav');
+    if (bottomNav) bottomNav.style.display = 'none';
+    const modal = document.getElementById('modal-backdrop');
+    if (modal) {
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+    updateHeaderDoctorName();
+    if (!isHiddenAdminPortalRoute()) {
+      renderAuthScreen();
+    }
+  }
+
   function enforceActiveSessionValidity(): boolean {
     const active = appState.activeClinician;
     if (!active) return false;
 
     if (isClinicianDeletedLocally(active.id, active.email, active.username)) {
-      appState.activeClinician = null;
-      localStorage.removeItem(SESSION_STORAGE_KEY);
       localStorage.removeItem(getWorkspaceStorageKey(active.id));
       localStorage.removeItem(getWorkspaceTimestampKey(active.id));
-      updateHeaderDoctorName();
-      if (!isHiddenAdminPortalRoute()) {
-        renderAuthScreen();
-      }
+      forceClearActiveSessionAndRedirect('Your account was removed by the Administrator and has been logged out.');
       return false;
     }
 
     const inRegistry = appState.clinicianAccounts.find((a: ClinicianAccount) => a.id === active.id);
     if (!inRegistry) {
-      appState.activeClinician = null;
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      updateHeaderDoctorName();
-      if (!isHiddenAdminPortalRoute()) {
-        renderAuthScreen();
-      }
+      forceClearActiveSessionAndRedirect('Your session is no longer valid and has been logged out.');
       return false;
     }
 
     if (isClinicianBannedLocally(inRegistry.id, inRegistry.email, inRegistry.username) || inRegistry.approvalStatus === 'banned') {
       inRegistry.approvalStatus = 'banned';
-      appState.activeClinician = null;
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      updateHeaderDoctorName();
-      if (!isHiddenAdminPortalRoute()) {
-        renderAuthScreen();
-      }
+      forceClearActiveSessionAndRedirect(
+        `Account Suspended: ${inRegistry.name} (${inRegistry.username}) has been banned by the Administrator. Offline and online access is restricted.`
+      );
+      return false;
+    }
+
+    if (inRegistry.approvalStatus !== 'approved') {
+      forceClearActiveSessionAndRedirect(
+        `Account Status (${inRegistry.approvalStatus.toUpperCase()}): Your account requires Administrator approval to access the workspace.`
+      );
+      return false;
+    }
+
+    if (isClinicianSubscriptionExpired(inRegistry)) {
+      forceClearActiveSessionAndRedirect(
+        `Subscription Expired: ${inRegistry.name}'s subscription ended on ${inRegistry.subscriptionEndDate || 'due date'}. You have been automatically logged out. Please renew (₱199/month) to sign in again.`
+      );
       return false;
     }
 
@@ -377,6 +408,12 @@ export function initMedFlowEngine(): void {
       ) {
         const localPending = pendingSyncMap[rem.id];
         const finalAcc: ClinicianAccount = localPending ? { ...rem, ...localPending } : { ...rem };
+        const subOverride = getClinicianSubscriptionOverrideLocally(finalAcc.id);
+        if (subOverride) {
+          if (subOverride.endDate) finalAcc.subscriptionEndDate = subOverride.endDate;
+          if (subOverride.startDate) finalAcc.subscriptionStartDate = subOverride.startDate;
+          if (subOverride.approvalStatus) finalAcc.approvalStatus = subOverride.approvalStatus as any;
+        }
         if (finalAcc.approvalStatus === 'banned' || isClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username)) {
           finalAcc.approvalStatus = 'banned';
           markClinicianBannedLocally(finalAcc.id, finalAcc.email, finalAcc.username);
@@ -403,28 +440,27 @@ export function initMedFlowEngine(): void {
           appState.activeClinician.email,
           appState.activeClinician.username
         );
-        appState.activeClinician = null;
-        localStorage.removeItem(SESSION_STORAGE_KEY);
-        updateHeaderDoctorName();
-        if (!isHiddenAdminPortalRoute()) {
-          renderAuthScreen();
-        }
+        forceClearActiveSessionAndRedirect('Your account was removed by the Administrator and has been logged out.');
+        showToast('Account removed by Administrator. Logged out.', 'warning');
       } else if (
         updatedSelf.approvalStatus === 'banned' ||
         isClinicianBannedLocally(updatedSelf.id, updatedSelf.email, updatedSelf.username)
       ) {
-        appState.activeClinician = null;
-        localStorage.removeItem(SESSION_STORAGE_KEY);
-        updateHeaderDoctorName();
-        if (!isHiddenAdminPortalRoute()) {
-          renderAuthScreen();
-        }
+        forceClearActiveSessionAndRedirect(
+          `Account Suspended: ${updatedSelf.name} has been banned by the Administrator. Offline and online access is restricted.`
+        );
+        showToast('Your account has been banned by the Administrator. Automatically logged out.', 'warning');
+      } else if (isClinicianSubscriptionExpired(updatedSelf)) {
+        forceClearActiveSessionAndRedirect(
+          `Subscription Expired: ${updatedSelf.name}'s subscription ended on ${updatedSelf.subscriptionEndDate || 'due date'}. Automatically logged out.`
+        );
+        showToast(`Subscription ended (${updatedSelf.subscriptionEndDate}). Automatically logged out.`, 'warning');
       } else {
         appState.activeClinician = updatedSelf;
         syncDoctorFromClinician(updatedSelf);
         updateHeaderDoctorName();
         if (!isHiddenAdminPortalRoute() && !canClinicianAccessApp(updatedSelf)) {
-          renderAuthScreen();
+          forceClearActiveSessionAndRedirect('Your subscription or account authorization is no longer active.');
         }
       }
     }
@@ -1168,20 +1204,20 @@ export function initMedFlowEngine(): void {
     if (idx < 0) return;
     const startInput = document.getElementById(`admin-sub-start-${clinicianId}`) as HTMLInputElement | null;
     const endInput = document.getElementById(`admin-sub-end-${clinicianId}`) as HTMLInputElement | null;
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getEffectiveTodayDateStr();
     const defaultEnd = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
-    const startDate = startInput?.value || todayStr;
+    let startDate = startInput?.value || todayStr;
     const endDate = endInput?.value || defaultEnd;
 
     if (endDate < startDate) {
-      showToast('End Date cannot be earlier than Start Date.', 'warning');
-      return;
+      startDate = endDate;
     }
 
     const monthsCount = calculateMonthsBetweenDates(startDate, endDate);
     const currentAcc = appState.clinicianAccounts[idx];
     unmarkClinicianBannedLocally(currentAcc.id, currentAcc.email, currentAcc.username);
     unmarkClinicianDeletedLocally(currentAcc.id, currentAcc.email, currentAcc.username);
+    setClinicianSubscriptionOverrideLocally(currentAcc.id, endDate, startDate, 'approved');
 
     const updated: ClinicianAccount = {
       ...currentAcc,
@@ -1193,13 +1229,55 @@ export function initMedFlowEngine(): void {
     };
 
     appState.clinicianAccounts[idx] = updated;
-    if (appState.activeClinician?.id === clinicianId) {
-      appState.activeClinician = updated;
+    if (appState.activeClinician?.id === clinicianId || localStorage.getItem(SESSION_STORAGE_KEY) === clinicianId) {
+      if (isClinicianSubscriptionExpired(updated)) {
+        appState.activeClinician = null;
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        appState.lastAuthNotice = `Subscription for ${updated.name} expired on ${endDate}. Automatically logged out.`;
+      } else {
+        appState.activeClinician = updated;
+      }
     }
     saveClinicianAccounts();
     syncClinicianToFirestore(updated);
     renderHiddenAdminPortal();
-    showToast(`Approved ${updated.name} (${monthsCount} mo • ₱${monthsCount * 199}: ${startDate} to ${endDate})`);
+    if (isClinicianSubscriptionExpired(updated)) {
+      showToast(`Subscription ended for ${updated.name} (End Date: ${endDate}). Account logged out & locked offline/online.`, 'warning');
+    } else {
+      showToast(`Approved ${updated.name} (${monthsCount} mo • ₱${monthsCount * 199}: ${startDate} to ${endDate})`);
+    }
+  };
+
+  window.adminExpireClinicianSubscription = (clinicianId: string) => {
+    const idx = appState.clinicianAccounts.findIndex((a: ClinicianAccount) => a.id === clinicianId);
+    if (idx < 0) return;
+    const targetAcc = appState.clinicianAccounts[idx];
+    const yesterdayDate = new Date(Date.now() - 86400000);
+    const yesterdayStr = `${yesterdayDate.getFullYear()}-${String(yesterdayDate.getMonth() + 1).padStart(2, '0')}-${String(yesterdayDate.getDate()).padStart(2, '0')}`;
+    const startStr =
+      targetAcc.subscriptionStartDate && targetAcc.subscriptionStartDate <= yesterdayStr
+        ? targetAcc.subscriptionStartDate
+        : yesterdayStr;
+
+    setClinicianSubscriptionOverrideLocally(targetAcc.id, yesterdayStr, startStr, 'approved');
+
+    const updated: ClinicianAccount = {
+      ...targetAcc,
+      approvalStatus: 'approved',
+      subscriptionStartDate: startStr,
+      subscriptionEndDate: yesterdayStr
+    };
+    appState.clinicianAccounts[idx] = updated;
+
+    if (appState.activeClinician?.id === clinicianId || localStorage.getItem(SESSION_STORAGE_KEY) === clinicianId) {
+      appState.activeClinician = null;
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Subscription Expired: ${updated.name}'s subscription was ended by the Administrator (${yesterdayStr}). Automatically logged out.`;
+    }
+    saveClinicianAccounts();
+    syncClinicianToFirestore(updated);
+    renderHiddenAdminPortal();
+    showToast(`Ended subscription for ${updated.name} (${yesterdayStr}). Account automatically logged out online & offline.`, 'warning');
   };
 
   window.adminBanClinicianAccount = (clinicianId: string) => {
@@ -1216,6 +1294,7 @@ export function initMedFlowEngine(): void {
     if (appState.activeClinician?.id === clinicianId || localStorage.getItem(SESSION_STORAGE_KEY) === clinicianId) {
       appState.activeClinician = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Account Suspended: ${updated.name} has been banned by the Administrator. Offline and online sign-in is blocked.`;
     }
     saveClinicianAccounts();
     syncClinicianToFirestore(updated);
@@ -1230,6 +1309,7 @@ export function initMedFlowEngine(): void {
     if (appState.activeClinician?.id === clinicianId || localStorage.getItem(SESSION_STORAGE_KEY) === clinicianId) {
       appState.activeClinician = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = 'Your account was permanently deleted by the Administrator.';
     }
     localStorage.removeItem(getWorkspaceStorageKey(clinicianId));
     localStorage.removeItem(getWorkspaceTimestampKey(clinicianId));
@@ -1260,6 +1340,35 @@ export function initMedFlowEngine(): void {
     }
   };
 
+  window.openAdminPortalInApp = () => {
+    appState.forceAdminPortalView = true;
+    try {
+      window.history.pushState({}, '', `${window.location.pathname}?portal=admin`);
+    } catch {
+      // Ignore history state errors in sandboxed iframes
+    }
+    renderHiddenAdminPortal();
+  };
+
+  window.downloadStandaloneAdminPortalApp = () => {
+    const currentPasskey = localStorage.getItem(ADMIN_PASSKEY_STORAGE_KEY) || 'admin199';
+    const htmlContent = buildStandaloneAdminPortalFileHTML(
+      firebaseConfig,
+      appState.clinicianAccounts || [],
+      currentPasskey
+    );
+    const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'MedFlow_PH_Admin_Portal.html';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('Downloaded MedFlow_PH_Admin_Portal.html! Open it anytime on your computer.');
+  };
+
   window.copyFreePlanFirestoreRules = () => {
     const rulesText = `rules_version = '2';
 service cloud.firestore {
@@ -1282,8 +1391,13 @@ service cloud.firestore {
   };
 
   window.exitAdminPortal = () => {
-    window.history.pushState({}, '', window.location.pathname);
-    if (canClinicianAccessApp(appState.activeClinician)) {
+    appState.forceAdminPortalView = false;
+    try {
+      window.history.pushState({}, '', window.location.pathname);
+    } catch {
+      // Ignore history pushState errors
+    }
+    if (enforceActiveSessionValidity() && canClinicianAccessApp(appState.activeClinician)) {
       switchView('home');
     } else {
       renderAuthScreen();
@@ -1453,6 +1567,16 @@ service cloud.firestore {
             </button>
           </div>
 
+          ${appState.lastAuthNotice ? `
+            <div class="mb-5 p-4 rounded-xl bg-amber-50 border-2 border-amber-300 text-amber-950 text-xs flex items-start justify-between gap-3 shadow-2xs">
+              <div class="space-y-1">
+                <p class="font-extrabold uppercase tracking-wider text-[10px] text-amber-800">Session Restricted / Automatically Logged Out</p>
+                <p class="font-bold leading-relaxed">${escapeHTML(appState.lastAuthNotice)}</p>
+              </div>
+              <button type="button" onclick="clearAuthNotice()" class="px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] cursor-pointer shrink-0">Dismiss</button>
+            </div>
+          ` : ''}
+
           ${mode === 'signin' ? `
             <form onsubmit="handleClinicianSignIn(event)" class="rounded-2xl border border-slate-200 overflow-hidden bg-white shadow-2xs">
               <div class="bg-gradient-to-r from-teal-800 via-teal-700 to-teal-800 border-b border-teal-600/30 px-5 py-3.5 flex items-center justify-between gap-2">
@@ -1483,6 +1607,14 @@ service cloud.firestore {
                   New Doctor, Medical Clerk, or Intern?
                   <button type="button" onclick="setAuthMode('signup')" class="text-teal-700 font-bold hover:underline cursor-pointer">Sign Up (₱199/month) →</button>
                 </p>
+                <div class="pt-3 mt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                  <button type="button" onclick="openAdminPortalInApp()" class="text-[11px] font-bold text-slate-500 hover:text-teal-800 transition cursor-pointer">
+                    🔐 Open Admin Portal
+                  </button>
+                  <button type="button" onclick="downloadStandaloneAdminPortalApp()" class="px-2.5 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 text-[11px] font-extrabold transition cursor-pointer">
+                    ⬇ Download Admin to Computer (.html)
+                  </button>
+                </div>
               </div>
             </form>
           ` : `
@@ -1922,6 +2054,8 @@ service cloud.firestore {
     if (found.approvalStatus === 'banned' || isClinicianBannedLocally(found.id, found.email, found.username)) {
       appState.activeClinician = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Account Suspended: ${found.name} has been banned by the Administrator. Offline and online sign-in is blocked.`;
+      renderAuthScreen();
       showToast('This account has been banned or suspended by the Administrator.', 'warning');
       return;
     }
@@ -1929,27 +2063,36 @@ service cloud.firestore {
     if (found.approvalStatus === 'rejected') {
       appState.activeClinician = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Account Declined: ${found.name}'s enrollment was declined by the Administrator.`;
+      renderAuthScreen();
       showToast('Your account enrollment was declined by the Administrator.', 'warning');
       return;
     }
 
-    appState.activeClinician = found;
-    localStorage.setItem(SESSION_STORAGE_KEY, found.id);
-    syncDoctorFromClinician(found);
-    loadClinicianWorkspace(found.id);
-    updateHeaderDoctorName();
-
     if (found.approvalStatus === 'pending') {
+      appState.activeClinician = null;
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Account Pending Approval: ${found.name} is awaiting Administrator subscription activation.`;
       renderAuthScreen();
       showToast('Your account is awaiting Admin enrollment approval.', 'warning');
       return;
     }
 
     if (isClinicianSubscriptionExpired(found)) {
+      appState.activeClinician = null;
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      appState.lastAuthNotice = `Subscription Expired: ${found.name}'s subscription ended on ${found.subscriptionEndDate || 'due date'}. Offline and online access is restricted until renewed (₱199/month).`;
       renderAuthScreen();
-      showToast(`Subscription expired on ${found.subscriptionEndDate}. Please renew (₱199/month).`, 'warning');
+      showToast(`Subscription expired on ${found.subscriptionEndDate}. Please renew (₱199/month) to log in.`, 'warning');
       return;
     }
+
+    appState.lastAuthNotice = '';
+    appState.activeClinician = found;
+    localStorage.setItem(SESSION_STORAGE_KEY, found.id);
+    syncDoctorFromClinician(found);
+    loadClinicianWorkspace(found.id);
+    updateHeaderDoctorName();
 
     const bottomNav = document.getElementById('bottom-nav');
     if (bottomNav) bottomNav.style.display = '';
@@ -1960,6 +2103,11 @@ service cloud.firestore {
         ? `Welcome back, ${found.name}! (${daysLeft} day${daysLeft === 1 ? '' : 's'} remaining on subscription)`
         : `Welcome back, ${found.name}!`
     );
+  };
+
+  window.clearAuthNotice = () => {
+    appState.lastAuthNotice = '';
+    renderAuthScreen();
   };
 
   window.handleClinicianSignUp = (e: Event) => {
@@ -6157,25 +6305,32 @@ service cloud.firestore {
         found &&
         !isClinicianDeletedLocally(found.id, found.email, found.username) &&
         !isClinicianBannedLocally(found.id, found.email, found.username) &&
-        found.approvalStatus !== 'banned'
+        found.approvalStatus === 'approved' &&
+        !isClinicianSubscriptionExpired(found)
       ) {
         appState.activeClinician = found;
         syncDoctorFromClinician(found);
         loadClinicianWorkspace(found.id);
       } else {
+        if (found && isClinicianSubscriptionExpired(found)) {
+          appState.lastAuthNotice = `Subscription Expired: ${found.name}'s subscription ended on ${found.subscriptionEndDate}. Automatically logged out.`;
+        } else if (found && (found.approvalStatus === 'banned' || isClinicianBannedLocally(found.id, found.email, found.username))) {
+          appState.lastAuthNotice = `Account Suspended: ${found.name} has been banned by the Administrator.`;
+        }
         localStorage.removeItem(SESSION_STORAGE_KEY);
         appState.activeClinician = null;
       }
     }
   }
 
-  // Listen for cross-tab storage changes (e.g., Admin bans or deletes an account while user is open in another tab offline)
+  // Listen for cross-tab storage changes (e.g., Admin bans, expires subscription, or deletes an account while user is open in another tab offline)
   window.addEventListener('storage', (ev: StorageEvent) => {
     if (
       ev.key === ACCOUNTS_STORAGE_KEY ||
       ev.key === SESSION_STORAGE_KEY ||
       ev.key === 'medflow_ph_deleted_clinicians_tombstones_v1' ||
-      ev.key === 'medflow_ph_banned_clinicians_ledger_v1'
+      ev.key === 'medflow_ph_banned_clinicians_ledger_v1' ||
+      ev.key === 'medflow_ph_subscription_expiry_ledger_v1'
     ) {
       try {
         const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
@@ -6195,6 +6350,37 @@ service cloud.firestore {
       }
     }
   });
+
+  // Periodic background watchdog:
+  // 1) Every 4 seconds: enforces local/offline session validity (immediately logs out if subscription end date is reached or account is banned/deleted offline).
+  // 2) Every 12 seconds when online: pulls latest ban/expiry/deletion ledger from Firestore so admin changes on any device take effect immediately.
+  let watchdogTickCount = 0;
+  window.setInterval(() => {
+    watchdogTickCount += 1;
+    try {
+      const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          appState.clinicianAccounts = sanitizeAndFilterClinicianAccounts(parsed);
+        }
+      }
+    } catch {
+      // Ignore parse errors
+    }
+
+    if (appState.activeClinician && !isHiddenAdminPortalRoute()) {
+      enforceActiveSessionValidity();
+    }
+
+    if (navigator.onLine && watchdogTickCount % 3 === 0) {
+      fetchAllCliniciansFromFirestore().then((remoteAccounts) => {
+        if (remoteAccounts !== null) {
+          reconcileCliniciansWithServer(remoteAccounts);
+        }
+      });
+    }
+  }, 4000);
 
   window.addEventListener('hashchange', () => {
     if (isHiddenAdminPortalRoute()) {

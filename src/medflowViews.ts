@@ -3710,20 +3710,58 @@ export function buildPatientRecordsHTML(appState: any): string {
   `;
 }
 
+const MAX_OBSERVED_DATE_KEY = 'medflow_ph_max_observed_date_v1';
+const SUBSCRIPTION_EXPIRY_LEDGER_KEY = 'medflow_ph_subscription_expiry_ledger_v1';
+
+export function getEffectiveTodayDateStr(): string {
+  const now = new Date();
+  const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  try {
+    const savedMax = localStorage.getItem(MAX_OBSERVED_DATE_KEY) || '';
+    if (!savedMax || localToday >= savedMax) {
+      localStorage.setItem(MAX_OBSERVED_DATE_KEY, localToday);
+      return localToday;
+    }
+    return savedMax;
+  } catch {
+    return localToday;
+  }
+}
+
+function getEffectiveSubscriptionEndDate(acc: any): string {
+  if (!acc) return '';
+  try {
+    const raw = localStorage.getItem(SUBSCRIPTION_EXPIRY_LEDGER_KEY);
+    if (raw && acc.id) {
+      const map = JSON.parse(raw);
+      if (map && map[acc.id] && typeof map[acc.id].endDate === 'string' && map[acc.id].endDate) {
+        return map[acc.id].endDate;
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return acc.subscriptionEndDate || '';
+}
+
 export function isClinicianSubscriptionExpired(acc: any): boolean {
   if (!acc) return true;
-  if (!acc.subscriptionEndDate) return false;
-  const todayStr = new Date().toISOString().split('T')[0];
-  return todayStr > acc.subscriptionEndDate;
+  const endDate = getEffectiveSubscriptionEndDate(acc);
+  if (!endDate || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return acc.approvalStatus === 'approved';
+  }
+  const todayStr = getEffectiveTodayDateStr();
+  return todayStr > endDate;
 }
 
 export function getSubscriptionDaysRemaining(acc: any): number | null {
-  if (!acc?.subscriptionEndDate || !/^\d{4}-\d{2}-\d{2}$/.test(acc.subscriptionEndDate)) {
+  const endDate = getEffectiveSubscriptionEndDate(acc);
+  if (!endDate || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
     return null;
   }
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getEffectiveTodayDateStr();
   const [ty, tm, td] = todayStr.split('-').map(Number);
-  const [ey, em, ed] = acc.subscriptionEndDate.split('-').map(Number);
+  const [ey, em, ed] = endDate.split('-').map(Number);
   const todayUtc = Date.UTC(ty, tm - 1, td);
   const endUtc = Date.UTC(ey, em - 1, ed);
   return Math.floor((endUtc - todayUtc) / 86400000);
@@ -3732,7 +3770,7 @@ export function getSubscriptionDaysRemaining(acc: any): number | null {
 export function buildHiddenAdminPortalHTML(appState: any, firebaseConfigObj: any): string {
   const isUnlocked = Boolean(appState.adminPortalUnlocked);
   const adminUrl = `${window.location.origin}${window.location.pathname}?portal=admin`;
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getEffectiveTodayDateStr();
   const defaultEndDate = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
 
   const currentAdminPasskey = localStorage.getItem('medflow_ph_admin_passkey_v1') || 'admin199';
@@ -3776,10 +3814,17 @@ export function buildHiddenAdminPortalHTML(appState: any, firebaseConfigObj: any
             >
               Unlock Admin Portal
             </button>
+            <button
+              type="button"
+              onclick="downloadStandaloneAdminPortalApp()"
+              class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs shadow-xs transition cursor-pointer flex items-center justify-center gap-1.5"
+            >
+              ⬇ Download Admin Portal to Computer (.html)
+            </button>
             <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-              <a href="${window.location.pathname}" class="font-bold text-slate-500 hover:text-teal-700">
+              <button type="button" onclick="exitAdminPortal()" class="font-bold text-slate-500 hover:text-teal-700 cursor-pointer">
                 ← Return to Clinician Sign-In
-              </a>
+              </button>
               <button
                 type="button"
                 onclick="toggleAdminForgotPassword(true)"
@@ -3931,6 +3976,14 @@ export function buildHiddenAdminPortalHTML(appState: any, firebaseConfigObj: any
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onclick="downloadStandaloneAdminPortalApp()"
+            class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-950 text-white border border-white/25 text-xs font-bold shadow-xs transition cursor-pointer flex items-center gap-1.5"
+            title="Download a standalone Admin Portal (.html) to your computer that connects directly to Cloud Firestore"
+          >
+            ⬇ Download Admin to Computer (.html)
+          </button>
           <button
             type="button"
             onclick="refreshAdminPortalAccounts()"
@@ -4268,6 +4321,20 @@ export function buildHiddenAdminPortalHTML(appState: any, firebaseConfigObj: any
                           >
                             ✓ Accept Enrollment &amp; Save Subscription
                           </button>
+                          ${
+                            !expired && acc.approvalStatus === 'approved'
+                              ? `
+                            <button
+                              type="button"
+                              onclick="adminExpireClinicianSubscription('${escapeHTML(acc.id)}')"
+                              class="px-3.5 py-2 rounded-xl bg-slate-700 hover:bg-slate-900 text-white text-xs font-bold transition cursor-pointer"
+                              title="End this clinician's subscription immediately and force automatic logout online and offline"
+                            >
+                              ⏱ End Subscription Now
+                            </button>
+                          `
+                              : ''
+                          }
                           ${
                             acc.approvalStatus !== 'banned'
                               ? `
